@@ -30,20 +30,29 @@ jobs:
         with:
           node-version: 20
 
-      - name: Install headless Chrome dependencies (without deprecated libasound2)
+      - name: Install headless Chrome dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+            unzip libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
             libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
             libxrandr2 libgbm1 libpango-1.0-0 libcairo2
 
-      - name: Auto-detect project root and install dependencies
+      - name: Auto-detect or unzip project and install dependencies
         id: locate
         run: |
           PKG_PATH=$(find . -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" | head -n 1)
           if [ -z "$PKG_PATH" ]; then
-            echo "ERROR: package.json not found!"
+            ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
+            if [ -n "$ZIP_FILE" ]; then
+              echo "Unzipping $ZIP_FILE..."
+              unzip -o "$ZIP_FILE" -d unzipped_project
+              PKG_PATH=$(find unzipped_project -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" | head -n 1)
+            fi
+          fi
+          if [ -z "$PKG_PATH" ]; then
+            echo "ERROR: Neither package.json nor a .zip file was found in this repo!"
+            ls -la
             exit 1
           fi
           PROJ_DIR=$(dirname "$PKG_PATH")
@@ -91,15 +100,22 @@ jobs:
         with:
           path: chunks_raw
 
-      - name: Install FFmpeg
+      - name: Install FFmpeg and unzip
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg unzip
 
       - name: Concatenate chunks losslessly and mux master audio
         run: |
           mkdir -p final_out
           AUDIO_PATH=$(find . -maxdepth 4 -name "master_audio.mp3" -not -path "*/node_modules/*" | head -n 1)
+          if [ -z "$AUDIO_PATH" ]; then
+            ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
+            if [ -n "$ZIP_FILE" ]; then
+              unzip -o "$ZIP_FILE" -d unzipped_project
+              AUDIO_PATH=$(find unzipped_project -maxdepth 4 -name "master_audio.mp3" | head -n 1)
+            fi
+          fi
           if [ -z "$AUDIO_PATH" ]; then
             echo "ERROR: master_audio.mp3 not found!"
             exit 1
@@ -109,7 +125,6 @@ jobs:
           find chunks_raw -name "chunk_*.mp4" | sort | while read -r f; do
             echo "file '$(realpath "$f")'" >> concat.txt
           done
-          cat concat.txt
 
           ffmpeg -y -f concat -safe 0 -i concat.txt -i "$AUDIO_PATH" \
             -map 0:v:0 -map 1:a:0 \
