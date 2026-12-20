@@ -1,0 +1,128 @@
+name: 16x Turbo Render Mariner 1 Short (Direct MP4 Release)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+env:
+  TOTAL_FRAMES: 3540
+  CHUNKS: 16
+  COMPOSITION_ID: Mariner1Short
+  OUTPUT_NAME: mariner1_missing_hyphen_1080x1920_60fps.mp4
+
+jobs:
+  render_chunk:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install headless Chrome dependencies (without deprecated libasound2)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
+            libxrandr2 libgbm1 libpango-1.0-0 libcairo2
+
+      - name: Auto-detect project root and install dependencies
+        id: locate
+        run: |
+          PKG_PATH=$(find . -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" | head -n 1)
+          if [ -z "$PKG_PATH" ]; then
+            echo "ERROR: package.json not found!"
+            exit 1
+          fi
+          PROJ_DIR=$(dirname "$PKG_PATH")
+          echo "proj_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
+          echo "Detected project directory: $PROJ_DIR"
+          cd "$PROJ_DIR"
+          npm install --no-audit --no-fund
+          npx remotion browser ensure
+
+      - name: Render chunk ${{ matrix.chunk }}
+        run: |
+          cd "${{ steps.locate.outputs.proj_dir }}"
+          CHUNK=${{ matrix.chunk }}
+          CHUNK_SIZE=$(( (TOTAL_FRAMES + CHUNKS - 1) / CHUNKS ))
+          START_FRAME=$(( CHUNK * CHUNK_SIZE ))
+          END_FRAME=$(( START_FRAME + CHUNK_SIZE - 1 ))
+          if [ "$END_FRAME" -ge "$TOTAL_FRAMES" ]; then
+            END_FRAME=$(( TOTAL_FRAMES - 1 ))
+          fi
+          echo "Rendering chunk $CHUNK: frames $START_FRAME-$END_FRAME"
+          mkdir -p out_chunks
+          PADDED=$(printf "%02d" "$CHUNK")
+          npx remotion render src/index.ts "$COMPOSITION_ID" "out_chunks/chunk_${PADDED}.mp4" \
+            --frames="${START_FRAME}-${END_FRAME}" \
+            --muted \
+            --codec=h264 \
+            --crf=18
+
+      - name: Upload chunk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: "${{ steps.locate.outputs.proj_dir }}/out_chunks/chunk_*.mp4"
+          retention-days: 1
+
+  stitch_and_release:
+    needs: render_chunk
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all 16 chunks
+        uses: actions/download-artifact@v4
+        with:
+          path: chunks_raw
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Concatenate chunks losslessly and mux master audio
+        run: |
+          mkdir -p final_out
+          AUDIO_PATH=$(find . -maxdepth 4 -name "master_audio.mp3" -not -path "*/node_modules/*" | head -n 1)
+          if [ -z "$AUDIO_PATH" ]; then
+            echo "ERROR: master_audio.mp3 not found!"
+            exit 1
+          fi
+          echo "Found master audio: $AUDIO_PATH"
+
+          find chunks_raw -name "chunk_*.mp4" | sort | while read -r f; do
+            echo "file '$(realpath "$f")'" >> concat.txt
+          done
+          cat concat.txt
+
+          ffmpeg -y -f concat -safe 0 -i concat.txt -i "$AUDIO_PATH" \
+            -map 0:v:0 -map 1:a:0 \
+            -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart \
+            "final_out/${OUTPUT_NAME}"
+
+          ls -lh "final_out/${OUTPUT_NAME}"
+
+      - name: Publish final MP4 directly to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="render-$(date +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" "final_out/${OUTPUT_NAME}" \
+            --title "Mariner 1 Short (1080x1920 60fps) - ${TAG}" \
+            --notes "Rendered with 16x Turbo parallel GitHub Actions pipeline. Download the MP4 directly from Assets below."
